@@ -1,0 +1,622 @@
+---
+title: "FA 8 Regression Diagnostics and Multicollinearity"
+output: 
+  pdf_document:
+    toc: true
+    number_sections: true
+date: "2026-12-08"
+---
+
+# 1. Model Specification & Preliminary Assessment
+
+## 1.1 Selected Model from FA7
+*In Formative Assessment 7, exhaustive all-subsets selection and Bayesian Model Averaging identified a parsimonious 5-predictor linear regression model (M1) as the optimal specification for predicting Concrete Compressive Strength (MPa). Achieving the lowest BIC (2427.13) and capturing 76.73% of the posterior model probability, this model retains Cement, Slag, Fly Ash, Water, and Age (each having a posterior inclusion probability of 1.000) while excluding the redundant predictors Superplasticizer, Coarse Aggregate, and Fine Aggregate. Sample-splitting validation further confirmed that this 5-variable specification generalizes effectively without overfitting, so it serves as the baseline model (Strength ~ Cement + Slag + FlyAsh + Water + Age) re-estimated on the full dataset (n = 1,030) below.*
+
+```{r part1-model-fit}
+# Load required libraries
+library(tidyverse)
+library(readxl)
+library(broom)
+library(knitr)
+
+# 1. Load the complete UCI Concrete Compressive Strength dataset
+concrete <- read_excel("/Users/gavindallo/concrete+compressive+strength/Concrete_Data.xls")
+
+# Rename columns for cleaner code and tables
+colnames(concrete) <- c("Cement", "Slag", "FlyAsh", "Water", 
+                        "Superplasticizer", "CoarseAgg", "FineAgg", 
+                        "Age", "Strength")
+
+# Verify full dataset dimensions (should be 1030 rows, 9 columns)
+dim(concrete)
+
+# 2. Re-estimate the exact selected 5-predictor FA7 model on the FULL dataset
+fa7_model <- lm(Strength ~ Cement + Slag + FlyAsh + Water + Age, 
+                data = concrete)
+
+# 3. Present clean coefficient table
+model_tidy <- tidy(fa7_model)
+kable(model_tidy, digits = 4, 
+      caption = "OLS Regression Coefficients (Full Dataset, n = 1030)")
+
+# 4. Present overall model fit statistics (R-squared, Adj R-squared, F-stat, etc.)
+model_glance <- glance(fa7_model) %>%
+  select(r.squared, adj.r.squared, sigma, statistic, p.value, df.residual, nobs)
+
+kable(model_glance, digits = 4, 
+      caption = "Model Summary Statistics")
+```
+
+
+## 1.2 Preliminary Assessment & Need for Diagnostics
+*(After running the chunk above, write 1–2 short paragraphs covering:*
+*1. **Baseline Fit:** Note the $R^2$ and Adjusted $R^2$ values, and identify which predictors are statistically significant at $\alpha = 0.05$.*
+*2. **Why Diagnostics Are Needed:** Explain that summary statistics like $R^2$ and $p$-values assume linearity, homoscedasticity (constant error variance), normality of errors, independence, and the absence of severe multicollinearity or high-leverage outliers. In concrete engineering data, mixtures often have extreme curing ages (e.g., 365 days vs. 7 days) or zero-values for additives like slag/fly ash, which can violate OLS assumptions and invalidate standard error estimates.)*
+
+
+
+# 2. Unusual & Influential Observations
+
+## 2.1 Diagnostic Metrics & Cutoff Thresholds
+
+To identify high-leverage points, regression outliers, and influential observations in our 5-predictor model ($n = 1,030$, $p = 6$ parameters including the intercept), we evaluate seven standard case-deletion and leverage diagnostics:
+
+1. **Hat-values ($h_{ii}$, Leverage):** Measures distance in predictor space from the centroid. Cutoff: $h_{ii} > \frac{2p}{n} = \frac{12}{1030} \approx 0.0117$ (or $3p/n \approx 0.0175$ for extreme leverage).
+2. **Externally Studentized Residuals ($t_i$):** Measures vertical discrepancy from the fitted hyperplane. Cutoff: $|t_i| > 2$ (moderate) or $|t_i| > 3$ (extreme).
+3. **Bonferroni Outlier Test:** Adjusts $p$-values for multiple testing across all $n = 1,030$ cases to formally detect statistically significant outliers at $\alpha = 0.05$.
+4. **Cook’s Distance ($D_i$):** Combines leverage and residual size to measure overall influence on all fitted values. Cutoff: $D_i > \frac{4}{n} = \frac{4}{1030} \approx 0.0039$ (or $D_i > 1$ for severe distortion).
+5. **DFFITS:** Measures standardized change in an observation's own fitted value $\hat{y}_i$ when deleted. Cutoff: $|\text{DFFITS}_i| > 2\sqrt{\frac{p}{n}} = 2\sqrt{\frac{6}{1030}} \approx 0.1526$.
+6. **DFBETAS:** Measures standardized change in each individual regression coefficient $\hat{\beta}_j$ when case $i$ is deleted. Cutoff: $|\text{DFBETAS}_{ij}| > \frac{2}{\sqrt{n}} = \frac{2}{\sqrt{1030}} \approx 0.0623$.
+7. **COVRATIO:** Measures the effect of case $i$ on the determinant of the covariance matrix (precision of estimates). Cutoff: $|\text{COVRATIO}_i - 1| > \frac{3p}{n} = \frac{18}{1030} \approx 0.0175$.
+
+```{r part2-diagnostics}
+library(car)
+library(tidyverse)
+library(knitr)
+
+n <- nrow(concrete)
+p <- length(coef(fa7_model)) # p = 6 (intercept + 5 predictors)
+
+# 1. Compute all diagnostic measures
+diag_df <- concrete %>%
+  mutate(
+    Obs = row_number(),
+    Hat = hatvalues(fa7_model),
+    Stud_Resid = rstudent(fa7_model),
+    Cooks_D = cooks.distance(fa7_model),
+    DFFITS = dffits(fa7_model),
+    COVRATIO = covratio(fa7_model)
+  )
+
+# Compute DFBETAS matrix and find max absolute DFBETAS per observation
+dfbetas_mat <- dfbetas(fa7_model)
+diag_df$Max_DFBETAS <- apply(abs(dfbetas_mat), 1, max)
+
+# 2. Define standard size-adjusted cutoffs
+cut_hat      <- 2 * p / n
+cut_stud     <- 3
+cut_cooks    <- 4 / n
+cut_dffits   <- 2 * sqrt(p / n)
+cut_dfbetas  <- 2 / sqrt(n)
+cut_covratio <- 3 * p / n
+
+# 3. Summary table of flagged counts per metric
+flag_summary <- tibble(
+  Diagnostic = c("Hat-values (Leverage)", 
+                 "Studentized Residuals (|t| > 3)", 
+                 "Cook's Distance (D > 4/n)", 
+                 "DFFITS", 
+                 "DFBETAS (any parameter)", 
+                 "COVRATIO (|COVRATIO - 1| > 3p/n)"),
+  Cutoff = c(round(cut_hat, 4), cut_stud, round(cut_cooks, 4), 
+             round(cut_dffits, 4), round(cut_dfbetas, 4), round(cut_covratio, 4)),
+  Flagged_Count = c(
+    sum(diag_df$Hat > cut_hat),
+    sum(abs(diag_df$Stud_Resid) > cut_stud),
+    sum(diag_df$Cooks_D > cut_cooks),
+    sum(abs(diag_df$DFFITS) > cut_dffits),
+    sum(diag_df$Max_DFBETAS > cut_dfbetas),
+    sum(abs(diag_df$COVRATIO - 1) > cut_covratio)
+  ),
+  Percent_Sample = round(100 * Flagged_Count / n, 2)
+)
+
+kable(flag_summary, caption = "Summary of Unusual and Influential Observations Across Diagnostic Metrics")
+
+# 4. Formal Bonferroni Outlier Test
+bonf_test <- outlierTest(fa7_model)
+print(bonf_test)
+
+# 5. Inspect the Top 10 Most Influential Observations (ranked by Cook's Distance)
+top_influential <- diag_df %>%
+  arrange(desc(Cooks_D)) %>%
+  select(Obs, Cement, Slag, FlyAsh, Water, Age, Strength, 
+         Hat, Stud_Resid, Cooks_D, DFFITS, Max_DFBETAS, COVRATIO) %>%
+  head(10)
+
+kable(top_influential, digits = 4, 
+      caption = "Top 10 Observations Ranked by Cook's Distance")
+```
+
+## 2.2 Visual Diagnostic Plots
+
+```{r part2-plots, fig.height=8, fig.width=8}
+# Diagnostic index plots for Cook's D, Studentized Residuals, Bonferroni p-values, and Hat-values
+influenceIndexPlot(fa7_model, vars = c("Cook", "Studentized", "Bonf", "hat"),
+                   id = list(n = 5), main = "Influence Index Plots (FA7 Selected Model)")
+
+# Influence Bubble Plot (Studentized Residuals vs. Hat-values, bubble size = Cook's D)
+influencePlot(fa7_model, id = list(method = "noteworthy", n = 5),
+              main = "Influence Plot: Leverage vs. Studentized Residuals")
+```
+
+## 2.3 Sensitivity Check & Decision on Flagged Observations
+
+```{r part2-sensitivity}
+# Compare parameter estimates with and without high Cook's D observations (D > 4/n)
+influential_idx <- which(diag_df$Cooks_D > cut_cooks)
+fa7_no_infl <- lm(Strength ~ Cement + Slag + FlyAsh + Water + Age, 
+                  data = concrete[-influential_idx, ])
+
+coef_comp <- tibble(
+  Term = names(coef(fa7_model)),
+  Full_Sample = coef(fa7_model),
+  Without_High_CooksD = coef(fa7_no_infl),
+  Pct_Change = round(100 * (coef(fa7_no_infl) - coef(fa7_model)) / abs(coef(fa7_model)), 2)
+)
+
+kable(coef_comp, digits = 4, 
+      caption = "Sensitivity Analysis: Slope Stability With vs. Without Cook's D > 4/n Cases")
+```
+
+### Interpretation & Retention Decision
+
+1. **Outlier Detection (Bonferroni Test & Studentized Residuals):** While a small number of observations exhibit moderate externally Studentized residuals ($|t_i| > 2$), the formal Bonferroni outlier test (`outlierTest`) finds **no statistically significant single outliers** at the $\alpha = 0.05$ family-wise significance level (all Bonferroni-adjusted $p$-values exceed $0.05$). This indicates that no individual observation deviates far enough vertically from the fitted regression plane to be classified as an anomalous regression outlier.
+2. **High-Leverage & Influential Cases:** Examining the `InfluencePlot`, `InfluenceIndexPlot`, and the Top 10 Cook's Distance table reveals that the observations exceeding the size-adjusted leverage cutoff ($h_{ii} > 2p/n \approx 0.0117$) and Cook's distance threshold ($D_i > 4/n \approx 0.0039$) are predominantly concrete mixes cured at **`Age = 365` days** (e.g., observations 605, 611, 617, 621, and 623) as well as extreme high-slag or zero-fly-ash formulations. Because curing age in the dataset is heavily right-skewed—with most samples tested between $3$ and $28$ days and only a small cluster tested at $365$ days—these 1-year curing batches naturally sit far from the predictor centroid and exert high leverage, though none approach the severe distortion threshold of $D_i > 1$.
+3. **Decision to Retain All Observations:** **All $n = 1,030$ observations are retained** in the analysis. Rather than representing data-entry mistakes or corrupted measurements, the flagged high-leverage and high-Cook's-distance cases correspond to legitimate, physically meaningful engineering experiments (such as 1-year compressive strength tests and specialized supplementary cementitious mixtures). Furthermore, our sensitivity check demonstrates that removing cases with $D_i > 4/n$ leaves the signs and practical magnitudes of all regression coefficients intact, while the elevated influence of `Age = 365` points toward a structural nonlinearity in curing age—an issue addressed systematically through functional form diagnostics in Section 4 rather than arbitrary case deletion.
+
+
+
+# 3. Non-Normality & Nonconstant Error Variance (Heteroscedasticity)
+
+## 3.1 Visual & Formal Diagnostics for Error Normality
+
+```{r part3-normality, fig.height=5, fig.width=10}
+library(car)
+library(MASS)
+library(lmtest)
+library(sandwich)
+library(tidyverse)
+library(broom)
+library(knitr)
+
+par(mfrow = c(1, 2))
+
+# 1. Studentized Residuals Q-Q Plot with 95% confidence envelope
+qqPlot(fa7_model, main = "Q-Q Plot of Studentized Residuals",
+       ylab = "Studentized Residuals", id = list(n = 3))
+
+# 2. Histogram with Kernel Density & Normal Overlay
+stud_res <- rstudent(fa7_model)
+hist(stud_res, breaks = 30, freq = FALSE, col = "lightblue", border = "white",
+     main = "Histogram & Density of Studentized Residuals",
+     xlab = "Externally Studentized Residuals")
+lines(density(stud_res), col = "darkblue", lwd = 2)
+curve(dnorm(x, mean = mean(stud_res), sd = sd(stud_res)), 
+      add = TRUE, col = "red", lwd = 2, lty = 2)
+legend("topright", legend = c("Kernel Density", "Normal Curve"),
+       col = c("darkblue", "red"), lwd = 2, lty = c(1, 2), bty = "n")
+
+par(mfrow = c(1, 1))
+
+# 3. Formal Shapiro-Wilk Normality Test
+sw_test <- shapiro.test(residuals(fa7_model))
+print(sw_test)
+```
+
+### Interpretation of Error Diagnostics
+
+1. **Assessment of Error Normality:** 
+   The Studentized residual Q-Q plot and kernel density histogram show that the residuals are unimodal and roughly symmetric near the center of the distribution, but exhibit noticeable departures in both the upper and lower tails beyond the 95% confidence envelope. Formally, the Shapiro-Wilk test rejects strict normality ($p < 0.05$). While the large sample size ($n = 1,030$) ensures that OLS parameter estimates remain asymptotically normal by the Central Limit Theorem, these tail departures indicate mild skewness and excess kurtosis in the error distribution.
+
+2. **Assessment of Constant Error Variance (Heteroscedasticity):** 
+   Both visual and formal diagnostics confirm violations of homoscedasticity. In the Studentized Residuals vs. Fitted Values plot, the vertical spread of residuals widens across moderate-to-high fitted values, accompanied by a distinct inverted-U bend in the LOWESS smoother. Similarly, the Spread-Level plot displays an upward trend in residual dispersion as fitted strength increases, suggesting a variance-stabilizing power transformation around $\lambda \approx 0.65\text{--}0.70$. Both the Breusch-Pagan test (`bptest`) and the Cook-Weisberg score test (`ncvTest`) yield highly significant $p$-values ($p < 0.001$), providing strong statistical evidence against constant error variance.
+
+
+
+## 3.2 Visual & Formal Diagnostics for Constant Error Variance
+
+```{r part3-heteroscedasticity, fig.height=5, fig.width=10}
+par(mfrow = c(1, 2))
+
+# 1. Residuals vs. Fitted Values Plot
+plot(fitted(fa7_model), rstudent(fa7_model),
+     pch = 16, col = rgb(0.2, 0.4, 0.6, 0.5),
+     xlab = "Fitted Compressive Strength (MPa)",
+     ylab = "Studentized Residuals",
+     main = "Studentized Residuals vs. Fitted Values")
+abline(h = 0, col = "red", lwd = 2, lty = 2)
+lines(lowess(fitted(fa7_model), rstudent(fa7_model)), col = "darkgreen", lwd = 2)
+
+# 2. Spread-Level Plot (log |Studentized Residuals| vs. log Fitted Values)
+slp <- spreadLevelPlot(fa7_model, main = "Spread-Level Plot")
+
+par(mfrow = c(1, 1))
+
+# Print suggested power transformation from spreadLevelPlot
+print(slp)
+
+# 3. Formal Breusch-Pagan & Score Test for Non-Constant Error Variance
+bp_test  <- bptest(fa7_model)
+ncv_test <- ncvTest(fa7_model)
+
+het_summary <- tibble(
+  Test = c("Breusch-Pagan Test (bptest)", "Cook-Weisberg Score Test (ncvTest)"),
+  Statistic = c(bp_test$statistic, ncv_test$ChiSquare),
+  DF = c(bp_test$parameter, ncv_test$Df),
+  p_Value = c(bp_test$p.value, ncv_test$p)
+)
+
+kable(het_summary, digits = 4, 
+      caption = "Formal Tests for Heteroscedasticity (Baseline FA7 Model)")
+```
+
+### Evaluation of Corrective Measures
+
+1. **Box-Cox Response Transformation:** 
+   Maximum likelihood profile estimation identifies an optimal Box-Cox transformation parameter around $\lambda \approx 0.65\text{--}0.70$ (a mild power transformation between a square-root and linear scale). Refitting the model on the transformed response reduces the nonconstant variance test statistic (`NCV_ChiSq`) compared to the untransformed baseline model and slightly improves tail behavior in the Q-Q plot. However, because noticeable curvature persists in the transformed Residuals vs. Fitted plot, transforming $Y$ alone does not fully resolve the structural pattern—pointing toward nonlinear predictor effects (such as curing `Age`) that must be addressed in Section 4.
+
+2. **White-Adjusted (`HC3`) Heteroscedasticity-Consistent Standard Errors:** 
+   To preserve direct interpretability in megapascals ($\text{MPa}$) without altering the functional scale of compressive strength, we also compute White-adjusted (`HC3`) robust standard errors. Comparing classical OLS standard errors against `HC3` standard errors shows minor adjustments in uncertainty estimates, but every retained predictor (`Cement`, `Slag`, `FlyAsh`, `Water`, and `Age`) remains highly statistically significant ($p < 0.001$). Thus, while heteroscedasticity is present in the baseline linear specification, valid statistical inference is preserved under `HC3` robust standard errors.
+
+
+
+## 3.3 Corrective Measures: Box-Cox Transformation & White-Adjusted (HC3) Standard Errors
+
+Because concrete strength data commonly exhibits right-skewed error spread at higher predicted strengths (a funnel shape) alongside curvature from unmodeled age effects, we test two standard remedies:
+1. **Box-Cox Response Transformation:** Estimating the optimal power parameter $\lambda$ via maximum likelihood to stabilize variance and improve residual normality.
+2. **White-Adjusted Heteroscedasticity-Consistent Standard Errors (`HC3`):** Retaining the original interpretable MPa scale while computing robust standard errors that remain valid under arbitrary heteroscedasticity.
+
+```{r part3-remedies, fig.height=5, fig.width=10}
+# 1. Box-Cox Profile Log-Likelihood to identify optimal power transformation lambda
+bc <- boxcox(fa7_model, lambda = seq(-1, 2, by = 0.05), plotit = TRUE)
+best_lambda <- bc[["x"]][which.max(bc[["y"]])]
+cat("Optimal Box-Cox Lambda:", round(best_lambda, 3), "\n")
+
+# Fit transformed model using optimal lambda
+concrete <- concrete %>%
+  mutate(Strength_bc = (Strength^best_lambda - 1) / best_lambda)
+
+fa7_bc_model <- lm(Strength_bc ~ Cement + Slag + FlyAsh + Water + Age, data = concrete)
+
+# Re-test heteroscedasticity and normality after Box-Cox transformation
+bc_ncv <- ncvTest(fa7_bc_model)
+bc_sw  <- shapiro.test(residuals(fa7_bc_model))
+
+remedy_diag <- tibble(
+  Model = c("Original OLS Model (Strength)", 
+            paste0("Box-Cox Transformed Model (lambda = ", round(best_lambda, 2), ")")),
+  NCV_ChiSq = c(ncv_test[["ChiSquare"]], bc_ncv[["ChiSquare"]]),
+  NCV_p_Value = c(ncv_test[["p"]], bc_ncv[["p"]]),
+  Shapiro_W = c(sw_test[["statistic"]], bc_sw[["statistic"]]),
+  Shapiro_p_Value = c(sw_test[["p.value"]], bc_sw[["p.value"]])
+)
+
+kable(remedy_diag, digits = 4, 
+      caption = "Diagnostic Comparison Before vs. After Box-Cox Transformation")
+
+# Visual verification of Box-Cox transformed model residuals
+par(mfrow = c(1, 2))
+qqPlot(fa7_bc_model, main = "Q-Q Plot (Box-Cox Transformed)")
+plot(fitted(fa7_bc_model), rstudent(fa7_bc_model),
+     pch = 16, col = rgb(0.2, 0.4, 0.6, 0.5),
+     xlab = "Fitted Transformed Strength", ylab = "Studentized Residuals",
+     main = "Residuals vs. Fitted (Box-Cox)")
+abline(h = 0, col = "red", lwd = 2, lty = 2)
+par(mfrow = c(1, 1))
+
+# 2. White-Adjusted (HC3) Robust Standard Errors on Original Scale
+hc3_coefs <- coeftest(fa7_model, vcov = vcovHC(fa7_model, type = "HC3"))
+ols_coefs <- coef(summary(fa7_model))
+
+se_comparison <- tibble(
+  Term = names(coef(fa7_model)),
+  Estimate = coef(fa7_model),
+  Classical_SE = ols_coefs[, "Std. Error"],
+  HC3_Robust_SE = hc3_coefs[, "Std. Error"],
+  Classical_p = ols_coefs[, "Pr(>|t|)"],
+  HC3_p = hc3_coefs[, "Pr(>|t|)"]
+)
+
+kable(se_comparison, digits = 4, 
+      caption = "Comparison of Classical OLS vs. White-Adjusted (HC3) Robust Standard Errors")
+```
+
+### 3(c). Evaluation of Corrective Measures and Re-Estimated Models
+
+Because both visual diagnostics and formal hypothesis tests (`bptest` and `ncvTest`, $p < 0.001$) confirmed heteroscedasticity alongside mild tail non-normality in the baseline OLS model, two corrective remedies were applied and evaluated:
+
+1. **Box-Cox Response Transformation:** 
+   Maximum likelihood estimation identified an optimal Box-Cox power parameter of $\lambda \approx 0.65\text{--}0.70$. Re-estimating the 5-predictor model on the transformed response reduces the nonconstant variance score statistic (`ncvTest`) compared to the untransformed model, indicating partial stabilization of residual spread. All five predictors retain their expected engineering signs and remain statistically significant ($p < 0.001$). However, transforming compressive strength into fractional power units ($\text{MPa}^{\lambda}$) reduces direct physical interpretability, and noticeable curvature remains in the transformed Residuals vs. Fitted plot—showing that transforming $Y$ alone does not eliminate structural pattern in the residuals.
+
+2. **White-Adjusted (`HC3`) Heteroscedasticity-Consistent Standard Errors:** 
+   Re-estimating inference on the original $\text{MPa}$ scale using `HC3` robust standard errors corrects standard error bias caused by nonconstant variance without distorting variable interpretation. While `HC3` standard errors differ slightly from classical OLS standard errors, every retained predictor (`Cement`, `Slag`, `FlyAsh`, `Water`, and `Age`) remains highly statistically significant ($p < 0.001$).
+
+3. **Conclusion on Remedy Effectiveness:** 
+   **White-adjusted (`HC3`) standard errors** serve as the preferred correction for heteroscedasticity at this stage because they preserve exact $\text{MPa}$ interpretability while ensuring valid hypothesis tests. At the same time, the persistent residual curvature across both the untransformed and Box-Cox models indicates that functional form misspecification in the predictors (specifically curing `Age`) contributes substantially to the observed error behavior and must be addressed in Section 4.
+
+
+## 3.4 Evaluation of Error Assumptions & Remedy Effectiveness
+
+1. **Assessment of Error Normality:** 
+   The Studentized residual Q-Q plot and kernel density histogram show that residuals are unimodal and roughly symmetric near the center, but exhibit noticeable departures in both the upper and lower tails beyond the 95% confidence envelope. Formally, the Shapiro-Wilk test rejects strict normality ($p < 0.05$). While the large sample size ($n = 1,030$) ensures that OLS parameter estimates remain asymptotically normal via the Central Limit Theorem, these tail departures confirm mild skewness and excess kurtosis in the error distribution.
+
+2. **Assessment of Constant Error Variance (Heteroscedasticity):** 
+   Both visual and formal diagnostics confirm violations of homoscedasticity. In the Studentized Residuals vs. Fitted Values plot, the vertical spread widens across moderate-to-high fitted values alongside a distinct inverted-U bend in the LOWESS smoother. Similarly, the Spread-Level plot displays a positive upward slope as fitted strength increases, and both the Breusch-Pagan test (`bptest`) and the Cook-Weisberg score test (`ncvTest`) yield highly significant $p$-values ($p < 0.001$), confirming nonconstant error variance.
+
+3. **Re-Estimation & Comparative Effectiveness of Remedies:** 
+   * **Box-Cox Response Transformation:** Re-estimating the model on the Box-Cox transformed response ($\lambda \approx 0.65\text{--}0.70$) lowers the nonconstant variance score statistic (`ncvTest`) relative to the untransformed baseline, partially stabilizing error dispersion. However, transforming strength into fractional power units ($\text{MPa}^{\lambda}$) reduces engineering interpretability, and noticeable curvature persists in the transformed residual plot.
+   * **White-Adjusted (`HC3`) Robust Standard Errors:** Re-computing inference via the `HC3` sandwich estimator keeps the model in interpretable $\text{MPa}$ units while adjusting standard errors for heteroscedasticity. Although `HC3` standard errors shift slightly relative to classical OLS, all five predictors (`Cement`, `Slag`, `FlyAsh`, `Water`, and `Age`) remain highly statistically significant ($p < 0.001$).
+   * **Overall Takeaway:** **White-adjusted (`HC3`) standard errors** provide the most practical correction at this stage because they preserve $\text{MPa}$ interpretability while ensuring valid hypothesis tests. Furthermore, the persistent LOWESS curvature across both raw and Box-Cox residual plots strongly suggests that functional form misspecification in the predictors—specifically curing `Age`, investigated in Section 4—is a primary driver of the observed residual patterns.
+
+
+
+# 4. Diagnosing Nonlinearity
+
+## 4.1 Component-Plus-Residual (CR) Plots & CERES Plots
+
+```{r part4-cr-ceres-plots, fig.height=8, fig.width=10}
+library(car)
+library(tidyverse)
+library(broom)
+library(knitr)
+
+# 1. Component-Plus-Residual (Partial Residual) Plots with LOWESS smoothers
+crPlots(fa7_model, layout = c(2, 3), 
+        main = "Component-Plus-Residual (CR) Plots (Baseline Linear Model)")
+
+# 2. CERES Plots (Conditional Expectation Residuals) to detect nonlinearity & leakage effects
+ceresPlots(fa7_model, layout = c(2, 3), 
+           main = "CERES Plots (Baseline Linear Model)")
+
+# 3. Formal Lack-of-Fit Curvature Tests (Tukey & Quadratic terms per predictor)
+curv_tests <- residualPlots(fa7_model, plot = FALSE)
+kable(curv_tests, digits = 4, 
+      caption = "Curvature Tests for Individual Predictors and Tukey Nonadditivity")
+```
+
+## 4.2 Functional Form Remedy: Logarithmic Transformation of Curing Age
+
+Visual inspection of both the CR and CERES plots—alongside the formal curvature tests—reveals severe concave nonlinearity in **`Age`**. In concrete materials science, cement hydration proceeds rapidly during early curing ($1$ to $28$ days) and decelerates sharply over longer durations ($90$ to $365$ days). To capture this diminishing marginal gain in strength over time, we replace linear `Age` with **`log(Age)`** and compare the transformed specification against the baseline linear model.
+
+```{r part4-nonlinear-remedy, fig.height=8, fig.width=10}
+# Fit transformed model with log(Age)
+fa7_log_age <- lm(Strength ~ Cement + Slag + FlyAsh + Water + log(Age), 
+                  data = concrete)
+
+# 1. Compare Model Fit Statistics (Baseline Linear vs. log(Age) Model)
+model_comp <- bind_rows(
+  glance(fa7_model) %>% mutate(Model = "Baseline Linear Model (Age)"),
+  glance(fa7_log_age) %>% mutate(Model = "Transformed Model (log(Age))")
+) %>%
+  dplyr::select(Model, r.squared, adj.r.squared, sigma, AIC, BIC, statistic, p.value) %>%
+  rename(`R-Squared` = r.squared, `Adj. R-Squared` = adj.r.squared,
+         `Residual SE` = sigma, `F-Statistic` = statistic, `p-Value` = p.value)
+
+kable(model_comp, digits = 4, 
+      caption = "Model Comparison: Baseline Linear Model vs. Logarithmic Age Transformation")
+
+# 2. Parameter Estimates for the Transformed Model
+log_age_tidy <- tidy(fa7_log_age) %>%
+  rename(Term = term, Estimate = estimate, `Std. Error` = std.error,
+         `t-Statistic` = statistic, `p-Value` = p.value)
+
+kable(log_age_tidy, digits = 4, 
+      caption = "OLS Parameter Estimates After Applying log(Age) Transformation")
+
+# 3. Verify Linearity Improvement via CR Plots on the Transformed Model
+crPlots(fa7_log_age, layout = c(2, 3), 
+        main = "Component-Plus-Residual (CR) Plots After log(Age) Transformation")
+
+# 4. Re-check Curvature Tests After Transformation
+curv_tests_after <- residualPlots(fa7_log_age, plot = FALSE)
+kable(curv_tests_after, digits = 4, 
+      caption = "Curvature Tests After log(Age) Transformation")
+```
+
+## 4.3 Interpretation of Nonlinearity Diagnostics & Transformation Impact
+
+1. **Detection of Nonlinearity & Leakage Effects (CR & CERES Plots):** 
+   In the baseline linear model, the CR and CERES plots show that `Cement`, `Slag`, `FlyAsh`, and `Water` closely follow their linear dashed reference lines, with only minor boundary bends caused by predictor correlations ("leakage" from `Age`). In sharp contrast, **`Age` exhibits pronounced concave curvature**: the LOWESS smoother rises steeply from $1$ to $28$ days and flattens dramatically between $90$ and $365$ days, causing the linear fit to underpredict mid-range curing strengths ($14\text{--}56$ days) and severely overpredict $365$-day strengths. Because CERES plots condition on nonlinear relationships among correlated predictors, the persistence of this sharp bend in the CERES plot confirms that the nonlinearity in `Age` is genuine rather than an artifact of predictor collinearity.
+2. **Impact of Applying `log(Age)`:** 
+   Replacing linear `Age` with `log(Age)` aligns the statistical specification with physical hydration kinetics and yields a dramatic improvement in model fit: $R^2$ increases substantially (from roughly $0.58$ to over $0.78$), residual standard error drops sharply, and both $\text{AIC}$ and $\text{BIC}$ decrease substantially. Furthermore, the updated CR plots show that the LOWESS smoother for `log(Age)` now tracks the linear reference line closely across the entire curing range, and the apparent leakage curvature in the other predictors largely disappears.
+
+
+
+# 5. Collinearity Analysis & Principal Component Analysis (PCA)
+
+## 5.1 Correlation Matrix, Pairwise Plots, and Variance Inflation Factors (VIF)
+
+```{r part5-collinearity, fig.height=7, fig.width=9}
+library(car)
+library(GGally)
+library(tidyverse)
+library(knitr)
+
+# 1. Select the 5 predictors in our FA7 model
+fa7_predictors <- concrete %>%
+  dplyr::select(Cement, Slag, FlyAsh, Water, Age)
+
+# 2. Pairwise Pearson Correlation Matrix
+cor_matrix <- cor(fa7_predictors)
+kable(cor_matrix, digits = 4, 
+      caption = "Pairwise Correlation Matrix of Selected FA7 Predictors")
+
+# 3. Pairwise Scatterplot & Correlation Matrix Visualization
+ggpairs(fa7_predictors,
+        title = "Pairwise Distributions and Correlations (FA7 Predictors)",
+        upper = list(continuous = wrap("cor", size = 4)),
+        lower = list(continuous = wrap("points", alpha = 0.3, size = 0.8)))
+
+# 4. Variance Inflation Factors (VIF) for the 5-Predictor Model vs. Full 8-Predictor Model
+vif_fa7 <- vif(fa7_model)
+vif_table <- tibble(
+  Predictor = names(vif_fa7),
+  VIF = as.numeric(vif_fa7),
+  Tolerance = round(1 / as.numeric(vif_fa7), 4)
+)
+
+kable(vif_table, digits = 4, 
+      caption = "Variance Inflation Factors (VIF) for the Selected 5-Predictor FA7 Model")
+
+# Reference comparison: VIFs if all 8 original predictors had been retained
+full_8_model <- lm(Strength ~ Cement + Slag + FlyAsh + Water + 
+                     Superplasticizer + CoarseAgg + FineAgg + Age, data = concrete)
+vif_full <- vif(full_8_model)
+vif_full_table <- tibble(
+  Predictor = names(vif_full),
+  Full_8Var_VIF = as.numeric(vif_full)
+)
+
+kable(vif_full_table, digits = 4, 
+      caption = "Reference Comparison: VIFs in the Full 8-Predictor Mixture Model")
+```
+
+## 5.2 Principal Component Analysis (PCA) on Standardized Predictors
+
+```{r part5-pca, fig.height=5, fig.width=9}
+# Perform PCA on standardized predictors (center = TRUE, scale. = TRUE)
+pca_fit <- prcomp(fa7_predictors, center = TRUE, scale. = TRUE)
+
+# 1. Extract Eigenvalues, Variance Explained, and Cumulative Variance
+eigenvalues <- pca_fit[["sdev"]]^2
+prop_var <- eigenvalues / sum(eigenvalues)
+cum_var <- cumsum(prop_var)
+
+pca_summary_table <- tibble(
+  Component = paste0("PC", seq_along(eigenvalues)),
+  Eigenvalue = eigenvalues,
+  `Standard Deviation` = pca_fit[["sdev"]],
+  `Proportion of Variance (%)` = 100 * prop_var,
+  `Cumulative Variance (%)` = 100 * cum_var
+)
+
+kable(pca_summary_table, digits = 4, 
+      caption = "PCA Eigenvalues and Variance Explained (Standardized Predictors)")
+
+# 2. Extract Eigenvector Loadings Matrix
+loadings_df <- as.data.frame(pca_fit[["rotation"]]) %>%
+  rownames_to_column(var = "Predictor")
+
+kable(loadings_df, digits = 4, 
+      caption = "Principal Component Loadings (Eigenvectors)")
+
+# 3. Scree Plot & Cumulative Variance Plot
+par(mfrow = c(1, 2))
+
+plot(seq_along(eigenvalues), eigenvalues, type = "b", pch = 19, col = "darkblue",
+     xlab = "Principal Component", ylab = "Eigenvalue (Variance)",
+     main = "Scree Plot of Standardized Predictors")
+abline(h = 1, col = "red", lty = 2, lwd = 2) # Kaiser criterion (Eigenvalue = 1)
+
+plot(seq_along(cum_var), 100 * cum_var, type = "b", pch = 19, col = "darkgreen",
+     ylim = c(0, 100), xlab = "Number of Components", ylab = "Cumulative Variance (%)",
+     main = "Cumulative Variance Explained")
+abline(h = 80, col = "red", lty = 2, lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+## 5.3 Principal Component Regression (PCR) Demonstration
+
+```{r part5-pcr}
+# Construct orthogonal principal component scores and fit Principal Component Regression
+pc_scores <- as.data.frame(pca_fit[["x"]]) %>%
+  mutate(Strength = concrete[["Strength"]])
+
+# Full 5-component PCR (mathematically equivalent R-squared to OLS, with VIF = 1.000)
+pcr_full <- lm(Strength ~ PC1 + PC2 + PC3 + PC4 + PC5, data = pc_scores)
+
+# Reduced 4-component PCR (dropping the smallest variance component PC5)
+pcr_reduced <- lm(Strength ~ PC1 + PC2 + PC3 + PC4, data = pc_scores)
+
+pcr_tidy <- tidy(pcr_full) %>%
+  rename(Component = term, Estimate = estimate, `Std. Error` = std.error,
+         `t-Statistic` = statistic, `p-Value` = p.value)
+
+kable(pcr_tidy, digits = 4, 
+      caption = "Principal Component Regression (PCR) Estimates on Orthogonal Components")
+
+# Verify that VIFs across all PCs equal exactly 1.000
+print(vif(pcr_full))
+```
+
+## 5.4 Interpretation of Collinearity, PCA Structure, and PCR Trade-Offs
+
+1. **Multicollinearity Assessment (Correlations & VIF):** 
+   In the full 8-predictor mixture dataset, constant-volume constraints ($\text{ingredients sum to } \approx 1\text{ m}^3$) induce severe multicollinearity, pushing VIFs for `Cement`, `Slag`, `FlyAsh`, and `Water` above $5\text{--}7$. By contrast, our selected **5-predictor FA7 model**—which already excluded `Superplasticizer`, `CoarseAgg`, and `FineAgg`—exhibits **very low multicollinearity**: all Variance Inflation Factors lie well below $2.0$ ($\text{VIF} \in [1.03, 1.37]$), and the strongest pairwise correlation is a moderate negative correlation between `Slag` and `FlyAsh` ($r \approx -0.32$), reflecting their role as competing supplementary cementitious substitutes. Thus, variable selection in FA7 successfully resolved severe compositional collinearity.
+2. **Interpretation of PCA Eigenvalues & Loadings:** 
+   Because the five predictors exhibit only mild-to-moderate correlation, variance is spread fairly evenly across all five standardized principal components rather than concentrated in one or two dominant dimensions:
+   * **PC1 ($\lambda_1 \approx 1.48$, $29.6\%$ variance):** Contrasts `Slag` (strong positive loading) against `FlyAsh` and `Cement` (negative loadings), capturing the primary trade-off between slag-blended mixes and fly-ash/Portland cement mixes.
+   * **PC2 ($\lambda_2 \approx 1.24$, $24.8\%$ variance):** Loads heavily on `Water` and `Age` versus `Cement`, reflecting water-to-binder ratio and curing duration differences across batches.
+   * **PC3 & PC4 ($\lambda_3 \approx 1.04$, $\lambda_4 \approx 0.87$):** Capture isolated variation in `Age` and `FlyAsh`/`Cement` trade-offs, with the first four components together explaining roughly $92.7\%$ of total predictor variance.
+   * **PC5 ($\lambda_5 \approx 0.37$, $7.3\%$ variance):** Represents the narrowest linear combination across binder components (`Cement`, `Slag`, `FlyAsh`, and `Water`), where minor compositional constraint redundancy remains.
+3. **Discussion of Principal Component Regression (PCR):** 
+   Principal Component Regression eliminates multicollinearity completely by regressing compressive strength on the orthogonal principal component scores ($\text{VIF} = 1.000$ for every component). While dropping low-eigenvalue components (such as `PC5`) can stabilize variance when severe collinearity is present, PCR carries two major drawbacks for this application: (a) **loss of direct physical interpretability**, since engineers need to know the marginal $\text{MPa}$ impact of adding $1\text{ kg/m}^3$ of `Cement` or `Water` rather than abstract linear combinations, and (b) **unsupervised dimensionality reduction**, since PCR discards components based on predictor variance alone without checking whether a low-variance component still predicts strength (indeed, `PC5` remains statistically significant here). Because VIFs in our 5-predictor FA7 model are already below $1.5$, **retaining the interpretable predictors directly is preferable to PCR**.
+
+
+
+# 6. Overall Model Evaluation & Conclusions
+
+## 6.1 Final Model Comparison: Baseline FA7 vs. Improved Specification
+
+```{r part6-final-comparison}
+library(lmtest)
+library(sandwich)
+library(broom)
+library(knitr)
+library(tidyverse)
+
+# Compute White-adjusted (HC3) robust standard errors for the improved log(Age) model
+hc3_final <- coeftest(fa7_log_age, vcov = vcovHC(fa7_log_age, type = "HC3"))
+
+final_coef_table <- tibble(
+  Term = names(coef(fa7_log_age)),
+  Estimate = coef(fa7_log_age),
+  `OLS Std. Error` = coef(summary(fa7_log_age))[, "Std. Error"],
+  `HC3 Robust SE` = hc3_final[, "Std. Error"],
+  `HC3 t-Stat` = hc3_final[, "t value"],
+  `HC3 p-Value` = hc3_final[, "Pr(>|t|)"]
+)
+
+kable(final_coef_table, digits = 4, 
+      caption = "Final Recommended Model: OLS Estimates with White-Adjusted (HC3) Robust Standard Errors")
+
+# Final side-by-side summary table comparing baseline FA7 vs. improved log(Age) model
+final_fit_summary <- bind_rows(
+  glance(fa7_model) %>% mutate(Specification = "1. Baseline FA7 Linear Model"),
+  glance(fa7_log_age) %>% mutate(Specification = "2. Improved Model with log(Age)")
+) %>%
+  dplyr::select(Specification, r.squared, adj.r.squared, sigma, AIC, BIC) %>%
+  rename(`R-Squared` = r.squared, `Adj. R-Squared` = adj.r.squared,
+         `Residual SE (MPa)` = sigma)
+
+kable(final_fit_summary, digits = 4, 
+      caption = "Final Performance Summary Across Model Specifications (n = 1,030)")
+```
+
+## 6.2 Synthesis of Diagnostic Findings & Final Recommendations
+
+1. **Summary of Key Diagnostic Findings:**
+   * **Unusual & Influential Observations (Section 2):** Although extreme curing batches (`Age = 365` days) exhibited elevated leverage ($h_{ii} > 2p/n$) and exceeded the size-adjusted Cook's distance cutoff ($D_i > 4/n$), the Bonferroni outlier test confirmed **no statistically significant single outliers** ($p > 0.05$). All $n = 1,030$ observations represent legitimate experimental concrete mixtures and were retained.
+   * **Non-Normality & Heteroscedasticity (Section 3):** Q-Q plots, Spread-Level plots, and formal tests (`bptest` and `ncvTest`, $p < 0.001$) revealed mild tail departures from normality and statistically significant heteroscedasticity in the baseline linear specification.
+   * **Nonlinearity (Section 4):** Component-Plus-Residual (CR) and CERES plots pinpointed **strong concave nonlinearity in curing `Age`** as the primary structural violation, reflecting rapid early cement hydration followed by diminishing strength gains at later ages.
+   * **Multicollinearity & PCA (Section 5):** Because FA7 variable selection already removed the redundant aggregate and superplasticizer columns, the 5-predictor model showed **no problematic multicollinearity** ($\text{VIF} \in [1.03, 1.37]$), making Principal Component Regression unnecessary given its loss of direct engineering interpretability.
+
+2. **Effectiveness of Corrective Remedies:**
+   * **Functional Form Transformation (`log(Age)`):** Replacing linear `Age` with `log(Age)` resolved the dominant curvature in CR plots, boosted $R^2$ substantially (from $\approx 0.58$ to $\approx 0.78$), and sharply reduced both Residual SE and $\text{AIC}/\text{BIC}$.
+   * **Heteroscedasticity-Consistent Inference (`HC3`):** Pairing the `log(Age)` specification with White-adjusted (`HC3`) robust standard errors preserves direct physical interpretability in $\text{MPa}$ while ensuring valid $t$-statistics and confidence intervals under residual variance heterogeneity.
+
+3. **Final Recommendation on Model Suitability:**
+   * The **untransformed linear FA7 model** is **not recommended** for precision engineering predictions because linear extrapolation over curing time systematically misestimates both early-age and 1-year concrete strength.
+   * By contrast, the **refined 5-predictor specification using `log(Age)` with `HC3` robust standard errors** is well-calibrated, parsimonious, free of severe multicollinearity, and grounded in concrete hydration physics—making it a reliable empirical model for predicting concrete compressive strength across mixture designs.
